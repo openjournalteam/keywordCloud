@@ -17,6 +17,9 @@ define('KEYWORD_BLOCK_MAX_ITEMS', 50);
 define('KEYWORD_BLOCK_CACHE_DAYS', 2);
 define('ONE_DAY_SECONDS', 60 * 60 * 24);
 define('TWO_DAYS_SECONDS', ONE_DAY_SECONDS * KEYWORD_BLOCK_CACHE_DAYS);
+define('KEYWORD_BLOCK_LOCK_WAIT_MICROSECONDS', 250000);
+define('KEYWORD_BLOCK_LOCK_POLL_INTERVAL_MICROSECONDS', 100000);
+define('KEYWORD_BLOCK_LOCK_MAX_WAIT_MICROSECONDS', 2000000);
 
 import('lib.pkp.classes.plugins.BlockPlugin');
 import('classes.submission.SubmissionDAO');
@@ -73,25 +76,117 @@ class KeywordCloudBlockPlugin extends BlockPlugin
             'keywords_' . $locale,
             [$this, 'cacheDismiss']
         );
+        
+        $keywords = $cache->getContents();
+        $cacheAge = $this->getCacheAge($cache);
+        $hasKeywords = ($keywords && $keywords !== '[]');
 
-        $keywords = & $cache->getContents();
-        $currentCacheTime = time() - $cache->getCacheTime();
-
-        if (
-            ($keywords && $keywords != '[]')
-            && $currentCacheTime < TWO_DAYS_SECONDS
-        ) {
+        // Fast path: fresh cache.
+        if ($hasKeywords && $cacheAge < TWO_DAYS_SECONDS) {
             return $keywords;
         }
+        // Prevent cache stampede: only one request may rebuild.
+        $lockHandle = $this->acquireRebuildLock($context->getId(), $locale);
+        if (!$hasKeywords && $lockHandle !== false) {
+            error_log(sprintf(
+                '[KeywordCloud] cache miss + get lock contextId=%d locale=%s',
+                (int) $context->getId(),
+                (string) $locale
+            ));
+        }
+        if ($lockHandle === false) {
+            // Another request is rebuilding; serve stale data if available.
+            if ($hasKeywords) {
+                return $keywords;
+            }
 
-        if ($currentCacheTime > TWO_DAYS_SECONDS) {
-            $cache->flush();
+            error_log(sprintf(
+                '[KeywordCloud] cache miss + waiting contextId=%d locale=%s',
+                (int) $context->getId(),
+                (string) $locale
+            ));
+
+            // Cold start: wait briefly for builder request to finish.
+            return $this->waitForKeywordsCache($cacheManager, $context->getId(), $locale);
         }
 
-        $cache->setEntireCache($this->getContextKeywords($context->getId(), $locale));
-        $keywords = & $cache->getContents();
+        try {
+            // Double-check after lock, another process may have refreshed.
+            $keywords = $cache->getContents();
+            $cacheAge = $this->getCacheAge($cache);
+            $hasKeywords = ($keywords && $keywords !== '[]');
 
-        return $keywords;
+            if ($hasKeywords && $cacheAge < TWO_DAYS_SECONDS) {
+                return $keywords;
+            }
+
+            $rebuiltKeywords = $this->getContextKeywords($context->getId(), $locale);
+            $cache->setEntireCache($rebuiltKeywords);
+            return $rebuiltKeywords;
+        } finally {
+            $this->releaseRebuildLock($lockHandle);
+        }
+    }
+
+    private function getCacheAge($cache)
+    {
+        $cacheTime = $cache->getCacheTime();
+        if (!$cacheTime) {
+            return PHP_INT_MAX;
+        }
+
+        return time() - $cacheTime;
+    }
+
+    private function acquireRebuildLock($contextId, $locale)
+    {
+        $lockPath = CacheManager::getFileCachePath() . DIRECTORY_SEPARATOR .
+            'keywords_' . $contextId . '_' . preg_replace('/[^A-Za-z0-9_.-]/', '_', $locale) . '.lock';
+        $lockHandle = @fopen($lockPath, 'c');
+
+        if ($lockHandle === false) {
+            return false;
+        }
+
+        if (!@flock($lockHandle, LOCK_EX | LOCK_NB)) {
+            fclose($lockHandle);
+            return false;
+        }
+
+        return $lockHandle;
+    }
+
+    private function waitForKeywordsCache($cacheManager, $contextId, $locale)
+    {
+        usleep(KEYWORD_BLOCK_LOCK_WAIT_MICROSECONDS);
+
+        $waitedMicroseconds = KEYWORD_BLOCK_LOCK_WAIT_MICROSECONDS;
+        while ($waitedMicroseconds <= KEYWORD_BLOCK_LOCK_MAX_WAIT_MICROSECONDS) {
+            $retryCache = $cacheManager->getFileCache(
+                $contextId,
+                'keywords_' . $locale,
+                [$this, 'cacheDismiss']
+            );
+            $retryKeywords = $retryCache->getContents();
+            if ($retryKeywords && $retryKeywords !== '[]') {
+                return $retryKeywords;
+            }
+
+            usleep(KEYWORD_BLOCK_LOCK_POLL_INTERVAL_MICROSECONDS);
+            $waitedMicroseconds += KEYWORD_BLOCK_LOCK_POLL_INTERVAL_MICROSECONDS;
+        }
+
+        return '[]';
+    }
+
+    private function releaseRebuildLock($lockHandle)
+    {
+        if (!$lockHandle) {
+            return;
+        }
+
+        @flock($lockHandle, LOCK_UN);
+        fclose($lockHandle);
     }
 
     private function getContextKeywords($contextId, $locale)
@@ -125,7 +220,7 @@ class KeywordCloudBlockPlugin extends BlockPlugin
 
         foreach ($topKeywords as $key => $countKey) {
             $keyword = new stdClass();
-            $keyword->text = $key;
+            $keyword->text = mb_convert_encoding($key, 'UTF-8', 'UTF-8');
             $keyword->size = $countKey;
             $keywords[] = $keyword;
         }
