@@ -191,37 +191,39 @@ class KeywordCloudBlockPlugin extends BlockPlugin
 
     private function getContextKeywords($contextId, $locale)
     {
-        $publicationIds = Services::get('publication')
-            ->getQueryBuilder([
-                'contextIds' => [$contextId]
-            ])
-            ->getQuery()
-            ->whereIn('s.status', [STATUS_PUBLISHED])
-            ->select('p.publication_id')
-            ->pluck('p.publication_id')
-            ->toArray();
-
-        $allKeywords = array();
         $submissionKeywordDao = DAORegistry::getDAO('SubmissionKeywordDAO');
-        foreach ($publicationIds as $publicationId) {
-            $publicationKeywords = $submissionKeywordDao->getKeywords($publicationId, [$locale]);
+        $query = "SELECT LOWER(TRIM(cves.setting_value)) AS keyword_text, COUNT(DISTINCT cv.assoc_id) AS keyword_count
+            FROM controlled_vocabs cv
+            INNER JOIN controlled_vocab_entries cve ON (cve.controlled_vocab_id = cv.controlled_vocab_id)
+            INNER JOIN controlled_vocab_entry_settings cves ON (cves.controlled_vocab_entry_id = cve.controlled_vocab_entry_id)
+            INNER JOIN publications p ON (p.publication_id = cv.assoc_id)
+            INNER JOIN submissions s ON (s.submission_id = p.submission_id)
+            WHERE cv.symbolic = ?
+                AND cv.assoc_type = ?
+                AND cves.setting_name = ?
+                AND cves.locale = ?
+                AND s.context_id = ?
+                AND s.status = ?
+                AND TRIM(cves.setting_value) <> ''
+            GROUP BY LOWER(TRIM(cves.setting_value))
+            ORDER BY keyword_count DESC, keyword_text ASC";
+        $params = array(
+            'submissionKeyword',
+            ASSOC_TYPE_PUBLICATION,
+            'submissionKeyword',
+            $locale,
+            (int) $contextId,
+            STATUS_PUBLISHED
+        );
 
-            if (count($publicationKeywords) > 0) {
-                $allKeywords = array_merge($allKeywords, $publicationKeywords[$locale]);
-            }
-        }
-
-        $uniqueKeywords = array_unique(array_map('strtolower', $allKeywords));
-        $countKeywords = array_count_values($uniqueKeywords);
-        arsort($countKeywords, SORT_NUMERIC);
-
-        $topKeywords = array_slice($countKeywords, 0, KEYWORD_BLOCK_MAX_ITEMS);
         $keywords = array();
-
-        foreach ($topKeywords as $key => $countKey) {
+        import('lib.pkp.classes.db.DBResultRange');
+        $rangeInfo = new DBResultRange(KEYWORD_BLOCK_MAX_ITEMS, 0);
+        $dbResult = $submissionKeywordDao->retrieveRange($query, $params, $rangeInfo);
+        foreach ($dbResult as $row) {
             $keyword = new stdClass();
-            $keyword->text = mb_convert_encoding($key, 'UTF-8', 'UTF-8');
-            $keyword->size = $countKey;
+            $keyword->text = mb_convert_encoding((string) $row->keyword_text, 'UTF-8', 'UTF-8');
+            $keyword->size = (int) $row->keyword_count;
             $keywords[] = $keyword;
         }
 
